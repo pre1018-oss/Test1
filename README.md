@@ -1,4 +1,4 @@
-local Players = game:GetService("Players")
+lua_code = '''local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -11,7 +11,7 @@ local backpack = player:WaitForChild("Backpack")
 local playerGui = player:WaitForChild("PlayerGui")
 
 local BASE_DETECT_RANGE = 5
-local STAT_VALUE = 52
+local DEFAULT_STAT_VALUE = 52
 local DEFAULT_CAMERA_MAX_DIST = 100
 
 local C_BLACK = Color3.fromRGB(0, 0, 0)
@@ -62,6 +62,8 @@ local baseClockTime = nil
 pcall(function() baseClockTime = Lighting.ClockTime end)
 
 local state = {
+	walkSpeed = DEFAULT_STAT_VALUE,
+	jumpPower = DEFAULT_STAT_VALUE,
 	keepPos = false,
 	afkGuard = true,
 	autoAttack = false,
@@ -69,7 +71,9 @@ local state = {
 	sitSpot = "head",
 	sitDist = 2.4,
 	noclip = false,
+	mimic = false,
 	spectate = false,
+	mimicCollapsed = false,
 	collapsed = false,
 	micro = false,
 	coordAnchor = false,
@@ -77,15 +81,17 @@ local state = {
 	cycleIndex = 0,
 	timeCycleIndex = 1,
 	sitListOpen = false,
+	mimicListOpen = false,
 }
 
-local EXPANDED_SIZE = UDim2.fromOffset(236, 172)
+local EXPANDED_SIZE = UDim2.fromOffset(236, 250)
 local SCALE = 0.7
 local TILE_SIZE = math.floor(42 * SCALE)
 local TILE_GAP = math.max(2, math.floor(3 * SCALE))
 local BAR_HEIGHT = math.floor(22 * SCALE)
 local GRID_TOP = math.floor(14 * SCALE)
-local GRID_H = TILE_SIZE * 3 + TILE_GAP * 2
+local GRID_ROWS = 4
+local GRID_H = TILE_SIZE * GRID_ROWS + TILE_GAP * (GRID_ROWS - 1)
 local BAR_GAP_FROM_GRID = math.floor(12 * SCALE)
 local COLLAPSED_SIZE = UDim2.fromOffset(
 	TILE_SIZE * 4 + TILE_GAP * 3 + math.floor(16 * SCALE),
@@ -103,8 +109,9 @@ local holdingJump = false
 local lastJump = 0
 local jumpingNow = false
 
-local selSit = nil
-local scanTimer, saveTimer, capTimer = 0, 0, 0
+local selSit, selMimic = nil, nil
+local mimicTracks = {}
+local mimicTimer, scanTimer, saveTimer, capTimer = 0, 0, 0, 0
 
 local specYaw, specPitch, specDist = 0, math.rad(16), 9
 local specDrag = false
@@ -115,9 +122,6 @@ local swappingTool = false
 local hlChar, hlObj = nil, nil
 local atkCount, lastAps, lastFa = 0, os.clock(), 0
 
---------------------------------------------------
--- 1. 20분 안티 AFK(기본 탑재) · 구매창 차단
---------------------------------------------------
 track(player.Idled:Connect(function()
 	if isDestroyed then return end
 	pcall(function()
@@ -154,9 +158,31 @@ pcall(function()
 	end
 end)
 
---------------------------------------------------
--- 2. 스탯(속도 52 / 점프 52) · 시야 고정(100) · 시간 고정 순환
---------------------------------------------------
+local function suppressVisualDistortion()
+	if isDestroyed then return end
+	pcall(function()
+		if hum and hum.CameraOffset.Magnitude > 0.001 then
+			hum.CameraOffset = Vector3.zero
+		end
+		for _, eff in ipairs(Lighting:GetChildren()) do
+			if eff:IsA("BlurEffect") or eff:IsA("DepthOfFieldEffect") or eff:IsA("ColorCorrectionEffect") or eff:IsA("SunRaysEffect") then
+				eff.Enabled = false
+			end
+		end
+		for _, p in ipairs(workspace:GetDescendants()) do
+			if p:IsA("ParticleEmitter") or p:IsA("Beam") or p:IsA("Trail") then
+				if p.Rate > 25 then p.Rate = 25 end
+			end
+		end
+	end)
+end
+
+track(Lighting.DescendantAdded:Connect(function(d)
+	if not isDestroyed and (d:IsA("BlurEffect") or d:IsA("DepthOfFieldEffect") or d:IsA("ColorCorrectionEffect") or d:IsA("SunRaysEffect")) then
+		pcall(function() d.Enabled = false end)
+	end
+end))
+
 local function applyCamMax()
 	if state.spectate or isDestroyed then return end
 	pcall(function()
@@ -167,12 +193,12 @@ local function applyCamMax()
 	end)
 end
 
-local function applyStats52()
+local function applyStats()
 	if not hum or isDestroyed then return end
 	pcall(function()
 		if not hum.UseJumpPower then hum.UseJumpPower = true end
-		if hum.JumpPower ~= STAT_VALUE then hum.JumpPower = STAT_VALUE end
-		if hum.WalkSpeed ~= STAT_VALUE then hum.WalkSpeed = STAT_VALUE end
+		if hum.JumpPower ~= state.jumpPower then hum.JumpPower = state.jumpPower end
+		if hum.WalkSpeed ~= state.walkSpeed then hum.WalkSpeed = state.walkSpeed end
 	end)
 end
 
@@ -191,9 +217,6 @@ local function applyTimeLock()
 	end
 end
 
---------------------------------------------------
--- 3. 비텔레포트 선택 대상 타격(FA) · 좌표/스냅/앵커+킬브릭 가드
---------------------------------------------------
 local function snapTo(cf, sec)
 	snapCf = cf
 	snapUntil = os.clock() + (sec or 0.35)
@@ -238,6 +261,7 @@ end
 
 local function getTargetPlayer()
 	if selSit and selSit.Parent then return selSit end
+	if selMimic and selMimic.Parent then return selMimic end
 	return nil
 end
 
@@ -299,9 +323,6 @@ local function strikeTargetWithoutTeleport(targetPlr)
 	return true
 end
 
---------------------------------------------------
--- 4. UI 생성
---------------------------------------------------
 local gui = Instance.new("ScreenGui")
 gui.Name = "UtGui"
 gui.ResetOnSpawn = false
@@ -400,6 +421,7 @@ end
 local row1 = makeRow(1, 0)
 local row2 = makeRow(2, TILE_SIZE + TILE_GAP)
 local row3 = makeRow(3, (TILE_SIZE + TILE_GAP) * 2)
+local row4 = makeRow(4, (TILE_SIZE + TILE_GAP) * 3)
 
 local function makeCircle(parent, order, txt, bg, w, h, tSize)
 	local b = cleanText(Instance.new("TextButton"))
@@ -455,6 +477,8 @@ stepCycleCircle.Position = UDim2.fromOffset(0, 0)
 local faCircle = makeCircle(faSplitFrame, 2, "FA", C_DARK_GRAY, splitW2, TILE_SIZE)
 faCircle.Position = UDim2.fromOffset(splitW2 + TILE_GAP, 0)
 
+local cpTile = makeCircle(row4, 1, "CP", C_DARK_GRAY)
+
 local infoBar = Instance.new("Frame")
 infoBar.Size = UDim2.new(1, -math.floor(16 * SCALE), 0, BAR_HEIGHT)
 infoBar.Position = UDim2.fromOffset(math.floor(8 * SCALE), GRID_TOP + GRID_H + BAR_GAP_FROM_GRID)
@@ -493,9 +517,6 @@ local pingLbl = makeCapSlot(1, 0.25, "0ms")
 local cntLbl = makeCapSlot(2, 0.16, tostring(#Players:GetPlayers()))
 local tgtLbl = makeCapSlot(3, 0.52, "Valentine")
 
---------------------------------------------------
--- 5. 전체 메뉴 스크롤 · 최하단 끄기 버튼
---------------------------------------------------
 local bodyScroll = Instance.new("ScrollingFrame")
 bodyScroll.Size = UDim2.new(1, -12, 1, -34)
 bodyScroll.Position = UDim2.fromOffset(6, 30)
@@ -517,8 +538,70 @@ local function cornerOnly(obj, r)
 	Instance.new("UICorner", obj).CornerRadius = UDim.new(0, r or 6)
 end
 
+local statRow = Instance.new("Frame")
+statRow.LayoutOrder = 1
+statRow.Size = UDim2.new(1, 0, 0, 22)
+statRow.BackgroundColor3 = C_PANEL
+statRow.BorderSizePixel = 0
+statRow.Parent = bodyScroll
+cornerOnly(statRow, 6)
+
+local wsInput = cleanText(Instance.new("TextBox"))
+wsInput.Size = UDim2.new(0.28, -2, 0, 16)
+wsInput.Position = UDim2.fromOffset(4, 3)
+wsInput.BackgroundColor3 = C_CARD
+wsInput.BorderSizePixel = 0
+wsInput.Text = tostring(state.walkSpeed)
+wsInput.PlaceholderText = "52"
+wsInput.PlaceholderColor3 = C_MUTED
+wsInput.TextColor3 = C_ORANGE
+wsInput.TextSize = 9
+wsInput.Font = FONT_MED
+wsInput.ClearTextOnFocus = false
+wsInput.Parent = statRow
+cornerOnly(wsInput, 4)
+
+local wsBtn = cleanText(Instance.new("TextButton"))
+wsBtn.Size = UDim2.new(0.20, -2, 0, 16)
+wsBtn.Position = UDim2.new(0.28, 3, 0, 3)
+wsBtn.BackgroundColor3 = C_CARD
+wsBtn.BorderSizePixel = 0
+wsBtn.Text = "WS"
+wsBtn.TextColor3 = C_ORANGE
+wsBtn.TextSize = 9
+wsBtn.Font = FONT_MED
+wsBtn.Parent = statRow
+cornerOnly(wsBtn, 4)
+
+local jpInput = cleanText(Instance.new("TextBox"))
+jpInput.Size = UDim2.new(0.28, -2, 0, 16)
+jpInput.Position = UDim2.new(0.50, 2, 0, 3)
+jpInput.BackgroundColor3 = C_CARD
+jpInput.BorderSizePixel = 0
+jpInput.Text = tostring(state.jumpPower)
+jpInput.PlaceholderText = "52"
+jpInput.PlaceholderColor3 = C_MUTED
+jpInput.TextColor3 = C_ORANGE
+jpInput.TextSize = 9
+jpInput.Font = FONT_MED
+jpInput.ClearTextOnFocus = false
+jpInput.Parent = statRow
+cornerOnly(jpInput, 4)
+
+local jpBtn = cleanText(Instance.new("TextButton"))
+jpBtn.Size = UDim2.new(0.20, -4, 0, 16)
+jpBtn.Position = UDim2.new(0.78, 2, 0, 3)
+jpBtn.BackgroundColor3 = C_CARD
+jpBtn.BorderSizePixel = 0
+jpBtn.Text = "JP"
+jpBtn.TextColor3 = C_ORANGE
+jpBtn.TextSize = 9
+jpBtn.Font = FONT_MED
+jpBtn.Parent = statRow
+cornerOnly(jpBtn, 4)
+
 local respawnRow = Instance.new("Frame")
-respawnRow.LayoutOrder = 1
+respawnRow.LayoutOrder = 2
 respawnRow.Size = UDim2.new(1, 0, 0, 20)
 respawnRow.BackgroundTransparency = 1
 respawnRow.Parent = bodyScroll
@@ -545,7 +628,7 @@ instantBtn.Parent = respawnRow
 cornerOnly(instantBtn, 6)
 
 local sitSection = Instance.new("Frame")
-sitSection.LayoutOrder = 2
+sitSection.LayoutOrder = 3
 sitSection.Size = UDim2.new(1, 0, 0, 66)
 sitSection.BackgroundColor3 = C_PANEL
 sitSection.BorderSizePixel = 0
@@ -660,8 +743,81 @@ local pLay = Instance.new("UIListLayout", pScroll)
 pLay.Padding = UDim.new(0, 2)
 pLay.SortOrder = Enum.SortOrder.LayoutOrder
 
+local mimicSec = Instance.new("Frame")
+mimicSec.LayoutOrder = 4
+mimicSec.Size = UDim2.new(1, 0, 0, 46)
+mimicSec.BackgroundColor3 = C_PANEL
+mimicSec.BorderSizePixel = 0
+mimicSec.Parent = bodyScroll
+cornerOnly(mimicSec, 7)
+
+local mHead = Instance.new("Frame")
+mHead.Size = UDim2.new(1, -8, 0, 18)
+mHead.Position = UDim2.fromOffset(4, 3)
+mHead.BackgroundTransparency = 1
+mHead.Parent = mimicSec
+
+local mTitle = cleanText(Instance.new("TextLabel"))
+mTitle.Size = UDim2.new(0.76, -2, 1, 0)
+mTitle.BackgroundTransparency = 1
+mTitle.Text = "CP · Valentine"
+mTitle.TextColor3 = C_ORANGE
+mTitle.TextSize = 9
+mTitle.Font = FONT_MED
+mTitle.TextXAlignment = Enum.TextXAlignment.Left
+mTitle.TextTruncate = Enum.TextTruncate.AtEnd
+mTitle.Parent = mHead
+
+local mColBtn = cleanText(Instance.new("TextButton"))
+mColBtn.Size = UDim2.new(0.24, 0, 1, 0)
+mColBtn.Position = UDim2.new(0.76, 0, 0, 0)
+mColBtn.BackgroundColor3 = C_CARD
+mColBtn.BorderSizePixel = 0
+mColBtn.Text = "CL"
+mColBtn.TextSize = 9
+mColBtn.Font = FONT_MED
+mColBtn.TextColor3 = C_ORANGE
+mColBtn.Parent = mHead
+cornerOnly(mColBtn, 5)
+
+local mBox = Instance.new("Frame")
+mBox.Size = UDim2.new(1, -8, 0, 20)
+mBox.Position = UDim2.fromOffset(4, 23)
+mBox.BackgroundTransparency = 1
+mBox.Parent = mimicSec
+
+local mSearch = cleanText(Instance.new("TextBox"))
+mSearch.Size = UDim2.new(1, 0, 0, 17)
+mSearch.BackgroundColor3 = C_CARD
+mSearch.BorderSizePixel = 0
+mSearch.Text = ""
+mSearch.PlaceholderText = "SR"
+mSearch.PlaceholderColor3 = C_MUTED
+mSearch.TextColor3 = C_ORANGE
+mSearch.TextSize = 9
+mSearch.Font = FONT_MED
+mSearch.ClearTextOnFocus = false
+mSearch.Parent = mBox
+cornerOnly(mSearch, 5)
+
+local mScroll = Instance.new("ScrollingFrame")
+mScroll.Size = UDim2.new(1, 0, 0, 42)
+mScroll.Position = UDim2.fromOffset(0, 20)
+mScroll.BackgroundColor3 = C_BLACK
+mScroll.BorderSizePixel = 0
+mScroll.ScrollBarThickness = 3
+mScroll.ScrollBarImageColor3 = C_ORANGE
+mScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+mScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+mScroll.Visible = false
+mScroll.Parent = mBox
+cornerOnly(mScroll, 5)
+local mLay = Instance.new("UIListLayout", mScroll)
+mLay.Padding = UDim.new(0, 2)
+mLay.SortOrder = Enum.SortOrder.LayoutOrder
+
 local killBottomBtn = cleanText(Instance.new("TextButton"))
-killBottomBtn.LayoutOrder = 3
+killBottomBtn.LayoutOrder = 5
 killBottomBtn.Size = UDim2.new(1, 0, 0, 20)
 killBottomBtn.BackgroundColor3 = C_RED_BTN
 killBottomBtn.BorderSizePixel = 0
@@ -672,9 +828,6 @@ killBottomBtn.Font = FONT_MED
 killBottomBtn.Parent = bodyScroll
 cornerOnly(killBottomBtn, 6)
 
---------------------------------------------------
--- 6. 기능 제어 · 갱신 · 종료
---------------------------------------------------
 local refreshBtns, refreshDropdowns, ensureLoop, stopLoop = function() end, function() end, function() end, function() end
 
 local function isMounted()
@@ -967,6 +1120,82 @@ track(UserInputService.InputChanged:Connect(function(inp, gp)
 	end
 end))
 
+local function getAnim(c)
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	return h and h:FindFirstChildOfClass("Animator") or nil
+end
+
+local function clearMimic()
+	for id, tr in pairs(mimicTracks) do
+		pcall(function() tr:Stop(0.1) tr:Destroy() end)
+		mimicTracks[id] = nil
+	end
+	pcall(function()
+		local s = char and char:FindFirstChild("Animate")
+		if s and s:IsA("LocalScript") then s.Disabled = false end
+	end)
+end
+
+local function syncMimic()
+	local tp = selMimic
+	local ta = getAnim(tp and tp.Character)
+	local ma = getAnim(char)
+	if not tp or not tp.Parent or not ta or not ma then return end
+	pcall(function()
+		local s = char and char:FindFirstChild("Animate")
+		if s and s:IsA("LocalScript") and not s.Disabled then s.Disabled = true end
+		local active = {}
+		for _, tr in ipairs(ta:GetPlayingAnimationTracks()) do
+			if tr.IsPlaying and tr.Animation and tr.Animation.AnimationId ~= "" then active[tr.Animation.AnimationId] = tr end
+		end
+		for _, mt in ipairs(ma:GetPlayingAnimationTracks()) do
+			local id = mt.Animation and mt.Animation.AnimationId
+			if id and not active[id] and not mimicTracks[id] then mt:Stop(0.1) end
+		end
+		for id, mt in pairs(mimicTracks) do
+			if not active[id] then mt:Stop(0.1) mt:Destroy() mimicTracks[id] = nil end
+		end
+		for id, ttr in pairs(active) do
+			local mt = mimicTracks[id]
+			if not mt then
+				local a = Instance.new("Animation")
+				a.AnimationId = id
+				local ld = ma:LoadAnimation(a)
+				if ld then
+					ld.Priority = Enum.AnimationPriority.Action4
+					ld.Looped = ttr.Looped
+					ld:Play(0.08, math.max(ttr.WeightCurrent, 0.1), ttr.Speed)
+					ld.TimePosition = ttr.TimePosition
+					mimicTracks[id] = ld
+					mt = ld
+				end
+			end
+			if mt then
+				if not mt.IsPlaying then mt:Play(0.05, math.max(ttr.WeightCurrent, 0.1), ttr.Speed) end
+				mt:AdjustSpeed(ttr.Speed)
+				mt:AdjustWeight(math.max(ttr.WeightCurrent, 0.1), 0.05)
+				if math.abs(mt.TimePosition - ttr.TimePosition) > 0.18 then mt.TimePosition = ttr.TimePosition end
+			end
+		end
+	end)
+end
+
+local function setMimic(on)
+	if on then
+		local tp = selMimic or selSit
+		if not tp or not tp.Parent then return end
+		selMimic = tp
+		state.mimic = true
+		mimicTimer = 0
+		ensureLoop()
+	else
+		state.mimic = false
+		clearMimic()
+		stopLoop()
+	end
+	refreshBtns()
+end
+
 local function refreshCapsule()
 	if isDestroyed then return end
 	local ms = 0
@@ -976,16 +1205,27 @@ local function refreshCapsule()
 	end)
 	pingLbl.Text = tostring(ms) .. "ms"
 	cntLbl.Text = tostring(#Players:GetPlayers())
-	tgtLbl.Text = ((selSit and selSit.Parent) and selSit.DisplayName) or "Valentine"
+	tgtLbl.Text = ((selSit and selSit.Parent) and selSit.DisplayName) or ((selMimic and selMimic.Parent) and selMimic.DisplayName) or "Valentine"
 end
 
 refreshDropdowns = function()
 	if isDestroyed then return end
 	pScroll.Visible = state.sitListOpen
 	sitSection.Size = state.sitListOpen and UDim2.new(1, 0, 0, 111) or UDim2.new(1, 0, 0, 66)
+
+	local mOpen = (not state.mimicCollapsed) and state.mimicListOpen
+	mScroll.Visible = mOpen
+	if state.mimicCollapsed then
+		mBox.Visible = false
+		mimicSec.Size = UDim2.new(1, 0, 0, 24)
+	else
+		mBox.Visible = true
+		mBox.Size = mOpen and UDim2.new(1, -8, 0, 64) or UDim2.new(1, -8, 0, 20)
+		mimicSec.Size = mOpen and UDim2.new(1, 0, 0, 90) or UDim2.new(1, 0, 0, 46)
+	end
 end
 
-local function rebuildList(scroll, qRaw, sel, onPick)
+local function rebuildList(scroll, qRaw, sel, star, onPick)
 	for _, c in ipairs(scroll:GetChildren()) do
 		if c:IsA("TextButton") or c:IsA("TextLabel") then c:Destroy() end
 	end
@@ -1001,7 +1241,7 @@ local function rebuildList(scroll, qRaw, sel, onPick)
 				b.Size = UDim2.new(1, -4, 0, 17)
 				b.BackgroundColor3 = picked and C_ORANGE or C_CARD
 				b.BorderSizePixel = 0
-				b.Text = (picked and "● " or "") .. string.format("%s (@%s)", op.DisplayName, op.Name)
+				b.Text = (picked and (star and "★ " or "● ") or "") .. string.format("%s (@%s)", op.DisplayName, op.Name)
 				b.TextColor3 = picked and C_BLACK or C_TEXT
 				b.TextSize = 9
 				b.Font = FONT_MED
@@ -1028,10 +1268,17 @@ local function rebuildList(scroll, qRaw, sel, onPick)
 end
 
 local function refreshLists()
-	rebuildList(pScroll, pSearch.Text, selSit, function(op)
+	rebuildList(pScroll, pSearch.Text, selSit, false, function(op)
 		selSit = op
+		if not selMimic then selMimic = op end
 		state.sitListOpen = false
 		if state.headSit then updateSit() elseif state.spectate then updateSpec() end
+		refreshDropdowns() refreshLists() refreshBtns() refreshCapsule()
+	end)
+	rebuildList(mScroll, mSearch.Text, selMimic, true, function(op)
+		selMimic = op
+		state.mimicListOpen = false
+		clearMimic()
 		refreshDropdowns() refreshLists() refreshBtns() refreshCapsule()
 	end)
 end
@@ -1046,11 +1293,23 @@ track(pSearch.InputBegan:Connect(function(inp)
 		refreshDropdowns()
 	end
 end))
+track(mSearch.Focused:Connect(function()
+	state.mimicListOpen = true
+	refreshDropdowns()
+end))
+track(mSearch.InputBegan:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		state.mimicListOpen = not state.mimicListOpen
+		refreshDropdowns()
+	end
+end))
 track(pSearch:GetPropertyChangedSignal("Text"):Connect(refreshLists))
+track(mSearch:GetPropertyChangedSignal("Text"):Connect(refreshLists))
 track(Players.PlayerAdded:Connect(function() if not isDestroyed then refreshLists() refreshCapsule() end end))
 track(Players.PlayerRemoving:Connect(function(lp)
 	if isDestroyed then return end
 	if selSit == lp then selSit = nil if state.headSit then setHeadSit(false) end end
+	if selMimic == lp then selMimic = nil if state.mimic then setMimic(false) end end
 	task.defer(function() if not isDestroyed then refreshLists() refreshBtns() refreshCapsule() end end)
 end))
 
@@ -1071,6 +1330,8 @@ refreshBtns = function()
 	spotF.TextColor3 = (state.sitSpot == "front") and C_BLACK or C_TEXT
 	spotB.BackgroundColor3 = (state.sitSpot == "back") and C_ORANGE or C_PANEL
 	spotB.TextColor3 = (state.sitSpot == "back") and C_BLACK or C_TEXT
+
+	mTitle.Text = "CP · " .. (((selMimic and selMimic.Parent) and selMimic.DisplayName) or "Valentine")
 
 	local function stTile(b, on)
 		b.BackgroundColor3 = on and C_ORANGE or C_DARK_GRAY
@@ -1093,13 +1354,14 @@ refreshBtns = function()
 	stepCycleCircle.Text = cycVal and tostring(cycVal) or "OFF"
 
 	stTile(faCircle, state.faTarget)
+	stTile(cpTile, state.mimic)
 	refreshCapsule()
 end
 
 local function killScript()
 	if isDestroyed then return end
 	isDestroyed = true
-	state.autoAttack = false state.headSit = false state.noclip = false
+	state.autoAttack = false state.headSit = false state.noclip = false state.mimic = false
 	state.spectate = false state.afkGuard = false state.coordAnchor = false
 	state.faTarget = false state.cycleIndex = 0 state.timeCycleIndex = 1
 	snapCf = nil lockedCf = nil
@@ -1111,12 +1373,13 @@ local function killScript()
 	table.clear(conns)
 	unguardParts()
 	setNoclipChar(false)
+	clearMimic()
 	if hlObj then pcall(function() hlObj:Destroy() end) hlObj = nil end
 	pcall(function()
 		if baseClockTime ~= nil then Lighting.ClockTime = baseClockTime end
 		local cam = workspace.CurrentCamera
 		if cam then cam.CameraType = Enum.CameraType.Custom if hum then cam.CameraSubject = hum end end
-		if hum then releaseLocks(hum) hum.WalkSpeed = STAT_VALUE hum.UseJumpPower = true hum.JumpPower = STAT_VALUE end
+		if hum then releaseLocks(hum) hum.WalkSpeed = DEFAULT_STAT_VALUE hum.UseJumpPower = true hum.JumpPower = DEFAULT_STAT_VALUE end
 		gui:Destroy()
 	end)
 end
@@ -1194,9 +1457,6 @@ local function setAfkCombined(on)
 	if on then ensureLoop() else stopLoop() end
 end
 
---------------------------------------------------
--- 7. 드래그 · 버튼 연결 · 루프 · 캐릭터 바인딩
---------------------------------------------------
 do
 	local drag, inpObj, startPos, startInput = false, nil, UDim2.new(), Vector3.zero
 	local function beginDrag(inp)
@@ -1233,6 +1493,21 @@ track(microBtn.Activated:Connect(function() setMicro(false) end))
 track(xModeTile.Activated:Connect(function() setMicro(true) end))
 track(killBottomBtn.Activated:Connect(killScript))
 
+track(wsBtn.Activated:Connect(function()
+	local n = tonumber(string.match(wsInput.Text, "^%s*(.-)%s*$") or "")
+	if n and n >= 0 and n <= 500 then
+		state.walkSpeed = n
+		applyStats()
+	end
+end))
+track(jpBtn.Activated:Connect(function()
+	local n = tonumber(string.match(jpInput.Text, "^%s*(.-)%s*$") or "")
+	if n and n >= 0 and n <= 500 then
+		state.jumpPower = n
+		applyStats()
+	end
+end))
+
 track(keepBtn.Activated:Connect(function()
 	state.keepPos = not state.keepPos
 	if state.keepPos and root then lastSafeCf = root.CFrame end
@@ -1247,6 +1522,11 @@ track(spotB.Activated:Connect(function() state.sitSpot = "back" if state.headSit
 track(sdBtn.Activated:Connect(function()
 	local n = tonumber(string.match(sdInput.Text, "^%s*(.-)%s*$") or "")
 	if n and n >= 0 and n <= 100 then state.sitDist = n if state.headSit then updateSit() end refreshBtns() end
+end))
+track(mColBtn.Activated:Connect(function()
+	state.mimicCollapsed = not state.mimicCollapsed
+	refreshDropdowns()
+	mColBtn.Text = state.mimicCollapsed and "EX" or "CL"
 end))
 
 track(exTile.Activated:Connect(function() setCollapsed(false) end))
@@ -1288,6 +1568,8 @@ track(faCircle.Activated:Connect(function()
 	if state.faTarget then ensureLoop() else stopLoop() end
 end))
 
+track(cpTile.Activated:Connect(function() setMimic(not state.mimic) end))
+
 local function doJump(h, r)
 	local now = os.clock()
 	if (now - lastJump) < 0.12 then return end
@@ -1295,7 +1577,7 @@ local function doJump(h, r)
 	jumpingNow = true
 	pcall(function()
 		local v = r.AssemblyLinearVelocity
-		r.AssemblyLinearVelocity = Vector3.new(v.X, math.max(v.Y, STAT_VALUE), v.Z)
+		r.AssemblyLinearVelocity = Vector3.new(v.X, math.max(v.Y, state.jumpPower), v.Z)
 		h.Jump = true
 		h:ChangeState(Enum.HumanoidStateType.Jumping)
 	end)
@@ -1322,7 +1604,7 @@ end))
 
 stopLoop = function()
 	if not state.keepPos and not state.afkGuard and not state.autoAttack
-		and not state.headSit and not state.noclip and not state.spectate
+		and not state.headSit and not state.noclip and not state.mimic and not state.spectate
 		and not state.coordAnchor and not state.faTarget and state.cycleIndex == 0
 	then
 		if hbConn then pcall(function() hbConn:Disconnect() end) hbConn = nil end
@@ -1331,6 +1613,7 @@ end
 
 rsConn = track(RunService.RenderStepped:Connect(function(dt)
 	if isDestroyed then return end
+	suppressVisualDistortion()
 	applyTimeLock()
 	if state.collapsed and not state.micro then
 		capTimer = capTimer + dt
@@ -1339,7 +1622,7 @@ rsConn = track(RunService.RenderStepped:Connect(function(dt)
 	if state.spectate then updateSpec() else applyCamMax() end
 	if not hum or not root or hum.Health <= 0 then return end
 	guardPos(root)
-	applyStats52()
+	applyStats()
 	if (holdingJump or hum.Jump) and not isMounted() and not state.coordAnchor then
 		if state.headSit then setHeadSit(false) return end
 		doJump(hum, root)
@@ -1351,11 +1634,15 @@ ensureLoop = function()
 	hbConn = RunService.Heartbeat:Connect(function(dt)
 		if isDestroyed or not hum or not root or hum.Health <= 0 then return end
 		guardPos(root)
-		applyStats52()
+		applyStats()
 		if state.noclip then setNoclipChar(true) end
 		if state.keepPos then
 			saveTimer = saveTimer + dt
 			if saveTimer >= 0.2 then saveTimer = 0 lastSafeCf = root.CFrame end
+		end
+		if state.mimic then
+			mimicTimer = mimicTimer + dt
+			if mimicTimer >= 0.05 then mimicTimer = 0 syncMimic() end
 		end
 		if state.headSit then updateSit() end
 		if state.spectate then updateSpec() end
@@ -1383,7 +1670,7 @@ ensureLoop = function()
 						sy = -110
 					end
 					if fm.Magnitude > 0.05 then
-						local thz = fm.Unit * STAT_VALUE
+						local thz = fm.Unit * state.walkSpeed
 						root.AssemblyLinearVelocity = Vector3.new(thz.X, sy, thz.Z)
 					else
 						root.AssemblyLinearVelocity = Vector3.new(0, sy, 0)
@@ -1403,6 +1690,7 @@ local function bindChar(c)
 	if isDestroyed then return end
 	for _, x in ipairs(charConns) do pcall(function() x:Disconnect() end) end
 	table.clear(charConns)
+	table.clear(mimicTracks)
 	table.clear(savedColl)
 	char = c
 	hum = c:WaitForChild("Humanoid", 10)
@@ -1411,16 +1699,17 @@ local function bindChar(c)
 	if not hum or not root then return end
 	releaseLocks(hum)
 	applyCamMax()
-	applyStats52()
+	applyStats()
+	suppressVisualDistortion()
 	if state.coordAnchor then lockedCf = root.CFrame end
 	if state.noclip then setNoclipChar(true) end
 	if state.keepPos or state.afkGuard or state.autoAttack or state.headSit
-		or state.noclip or state.spectate or state.coordAnchor or state.faTarget or state.cycleIndex > 0
+		or state.noclip or state.mimic or state.spectate or state.coordAnchor or state.faTarget or state.cycleIndex > 0
 	then
 		ensureLoop()
 	end
-	table.insert(charConns, hum:GetPropertyChangedSignal("WalkSpeed"):Connect(applyStats52))
-	table.insert(charConns, hum:GetPropertyChangedSignal("JumpPower"):Connect(applyStats52))
+	table.insert(charConns, hum:GetPropertyChangedSignal("WalkSpeed"):Connect(applyStats))
+	table.insert(charConns, hum:GetPropertyChangedSignal("JumpPower"):Connect(applyStats))
 	table.insert(charConns, c.ChildAdded:Connect(function(ch)
 		if not isDestroyed and ch:IsA("Tool") and not swappingTool then
 			lockedTool = ch
@@ -1440,6 +1729,7 @@ end
 if player.Character then bindChar(player.Character) end
 track(player.CharacterAdded:Connect(bindChar))
 
+suppressVisualDistortion()
 applyCamMax()
 applyTimeLock()
 refreshDropdowns()
@@ -1447,3 +1737,9 @@ refreshLists()
 refreshBtns()
 refreshCapsule()
 if state.afkGuard then ensureLoop() end
+'''
+
+with open("utility_script.lua", "w", encoding="utf-8") as f:
+    f.write(lua_code)
+
+print("Generated lines:", len(lua_code.splitlines()))
