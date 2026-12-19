@@ -16,8 +16,6 @@ local DEFAULT_SIT_SPOT = "head"
 local DEFAULT_HITBOX_TRANSPARENCY = 0.72
 local MICRO_DOUBLE_TAP_SEC = 0.32
 local ESP_TAG_STUD_OFFSET = Vector3.new(0, 4.4, 0)
-local CHASE_AUTO_RESPAWN_DIST = 60.0
-local CHASE_AUTO_RESPAWN_COOLDOWN = 4.0
 local KILL_BURST_COUNT = 3
 local KILL_BURST_INTERVAL = 0.055
 local KILL_HOLD_SEC = 0.35
@@ -105,7 +103,7 @@ local snapUntil = 0
 local hbConn, rsConn = nil, nil
 local friendCache = {}
 local holdingJump, jumpingNow = false, false
-local lastJump, capTimer, lastAutoRespawnAt = 0, 0, 0
+local lastJump, capTimer = 0, 0
 local burstRunning = false
 local menuPos = UDim2.fromScale(0.66, 0.14)
 local microPos = UDim2.fromScale(0.84, 0.14)
@@ -1095,7 +1093,6 @@ local function resetCustomSettings()
 	state.sitSpot = DEFAULT_SIT_SPOT
 	state.sitDist = DEFAULT_SIT_DIST
 	snapCf = nil
-	lastAutoRespawnAt = 0
 	sdInput.Text = tostring(DEFAULT_SIT_DIST)
 	restoreFlexibleHitboxes()
 	clearEspVisuals()
@@ -1531,7 +1528,7 @@ do
 	end))
 	track(UserInputService.InputEnded:Connect(function(inp)
 		if not trackingTap then return end
-		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType.MouseButton1 then
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
 			trackingTap = false
 			local now = os.clock()
 			if microDidDrag or (now - downTime) > 0.6 then lastMicroTapTime = 0 return end
@@ -1682,21 +1679,6 @@ track(UserInputService.JumpRequest:Connect(function()
 	doJump(hum, root)
 end))
 
-local function checkChaseDistanceAutoRespawn()
-	local tp = getActiveChaseTarget()
-	if not tp or not hum or hum.Health <= 0 then return end
-	local myPos = getMyReferencePos()
-	local tPart = getTargetPartForPlayer(tp)
-	if not myPos or not tPart then return end
-	if (myPos - tPart.Position).Magnitude > CHASE_AUTO_RESPAWN_DIST then
-		local now = os.clock()
-		if (now - lastAutoRespawnAt) >= CHASE_AUTO_RESPAWN_COOLDOWN then
-			lastAutoRespawnAt = now
-			instantRespawn()
-		end
-	end
-end
-
 stopLoop = function()
 	if not (state.autoAttack or state.headSit or state.spectate or state.bringTarget or state.dEspPlus or activeChaseId ~= nil) then
 		if hbConn then pcall(function() hbConn:Disconnect() end) hbConn = nil end
@@ -1740,7 +1722,6 @@ ensureLoop = function()
 		if isDestroyed then return end
 		if state.dEspPlus then stepFlexibleHitbox() end
 		if state.bringTarget then pullTargetFacingMe() end
-		checkChaseDistanceAutoRespawn()
 		if not hum or not root or hum.Health <= 0 then return end
 		guardPos(root)
 		applyStats52()
