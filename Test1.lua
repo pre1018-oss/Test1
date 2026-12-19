@@ -16,10 +16,11 @@ local DEFAULT_SIT_SPOT = "head"
 local DEFAULT_HITBOX_TRANSPARENCY = 0.72
 local MICRO_DOUBLE_TAP_SEC = 0.32
 local ESP_TAG_STUD_OFFSET = Vector3.new(0, 4.4, 0)
-local FLY_TELEPORT_INTERVAL = 0.3
+local CHASE_AUTO_RESPAWN_DIST = 60.0
+local CHASE_AUTO_RESPAWN_COOLDOWN = 4.0
 local KILL_BURST_COUNT = 3
-local KILL_BURST_INTERVAL = 0.05
-local AUTO_ATTACK_INTERVAL = 0.05
+local KILL_BURST_INTERVAL = 0.055
+local KILL_HOLD_SEC = 0.35
 
 local C_BLACK = Color3.fromRGB(0, 0, 0)
 local C_WHITE = Color3.fromRGB(255, 255, 255)
@@ -70,7 +71,7 @@ end
 
 local state = {
 	autoAttack = false,
-	headSit = false,
+	hsMode = "OFF", -- "OFF" | "HS" | "FS"
 	sitSpot = DEFAULT_SIT_SPOT,
 	sitDist = DEFAULT_SIT_DIST,
 	spectate = false,
@@ -81,6 +82,18 @@ local state = {
 	dEspPlus = false,
 	listExpanded = true,
 }
+
+local function isHeadSitActive()
+	return state.hsMode == "HS"
+end
+
+local function isFlightSitActive()
+	return state.hsMode == "FS"
+end
+
+local function isAnySitModeActive()
+	return state.hsMode == "HS" or state.hsMode == "FS"
+end
 
 local SCALE = 0.7
 local TILE_SIZE = math.floor(42 * SCALE)
@@ -101,12 +114,10 @@ local MICRO_SIZE = UDim2.fromOffset(44, 44)
 local char, hum, root = nil, nil, nil
 local snapCf = nil
 local snapUntil = 0
-local lastFlyTpAt = 0
-local lastAutoAtkAt = 0
 local hbConn, rsConn = nil, nil
 local friendCache = {}
 local holdingJump, jumpingNow = false, false
-local lastJump, capTimer = 0, 0
+local lastJump, capTimer, lastAutoRespawnAt = 0, 0, 0
 local burstRunning = false
 local menuPos = UDim2.fromScale(0.66, 0.14)
 local microPos = UDim2.fromScale(0.84, 0.14)
@@ -239,8 +250,13 @@ local function snapTo(cf, sec)
 	if not r then return end
 	pcall(function()
 		if h then
-			h.Sit = false
-			h.PlatformStand = false
+			if isFlightSitActive() then
+				h.Sit = false
+				h.PlatformStand = false
+			elseif not isHeadSitActive() then
+				h.Sit = false
+				h.PlatformStand = false
+			end
 		end
 		r.AssemblyLinearVelocity = Vector3.zero
 		r.AssemblyAngularVelocity = Vector3.zero
@@ -301,7 +317,7 @@ local function getTargetDistanceMeters(tp)
 end
 
 local function isMounted()
-	if state.headSit or state.bringTarget or not hum or not char then return false end
+	if isAnySitModeActive() or state.bringTarget or not hum or not char then return false end
 	if hum.Sit or hum.SeatPart ~= nil then return true end
 	local okState, st = pcall(function() return hum:GetState() end)
 	if okState and st == Enum.HumanoidStateType.Seated then return true end
@@ -915,12 +931,10 @@ local function findAttackTool()
 		lockedTool = equipped
 		return equipped
 	end
-
 	if lockedTool and lockedTool.Parent and lockedTool:IsA("Tool") then
 		lastToolName = lockedTool.Name
 		return lockedTool
 	end
-
 	local bp = player:FindFirstChild("Backpack") or backpack
 	if lastToolName then
 		local matched = findToolByName(char, lastToolName) or findToolByName(bp, lastToolName)
@@ -929,7 +943,6 @@ local function findAttackTool()
 			return matched
 		end
 	end
-
 	local fallback = bp and bp:FindFirstChildOfClass("Tool")
 	if fallback then
 		lockedTool = fallback
@@ -941,7 +954,7 @@ end
 
 local function fireSingleAttack(activeTool)
 	local myPos = getMyReferencePos()
-	if not myPos or not activeTool or not hum or hum.Health <= 0 then return false end
+	if not myPos or not activeTool then return false end
 	local closestPart, best = nil, BASE_DETECT_RANGE
 	for _, op in ipairs(Players:GetPlayers()) do
 		if op ~= player and not isFriendPlayer(op) and op.Character then
@@ -956,46 +969,26 @@ local function fireSingleAttack(activeTool)
 			end
 		end
 	end
-	if closestPart then
+	if closestPart and hum and hum.Health > 0 then
 		lastToolName = activeTool.Name
 		lockedTool = activeTool
 		pcall(function()
 			local myRoot = root or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
-			if myRoot and myRoot:IsA("BasePart") and not state.headSit then
+			if myRoot and myRoot:IsA("BasePart") then
 				local lookTarget = Vector3.new(closestPart.Position.X, myRoot.Position.Y, closestPart.Position.Z)
 				if (lookTarget - myRoot.Position).Magnitude > 1e-3 then
 					myRoot.CFrame = CFrame.lookAt(myRoot.Position, lookTarget)
 				end
 			end
-			if char and char:FindFirstChildOfClass("Tool") ~= activeTool then
-				swappingTool = true
-				hum:UnequipTools()
-				hum:EquipTool(activeTool)
-				swappingTool = false
-			end
+			swappingTool = true
+			hum:UnequipTools()
+			hum:EquipTool(activeTool)
+			swappingTool = false
 			activeTool:Activate()
 		end)
 		return true
 	end
 	return false
-end
-
-local function triggerKillBurst()
-	if isDestroyed or burstRunning or not state.autoAttack then return end
-	local t = findAttackTool()
-	if not t then return end
-	burstRunning = true
-	task.spawn(function()
-		for i = 1, KILL_BURST_COUNT do
-			if isDestroyed or not state.autoAttack then break end
-			local curTool = findAttackTool()
-			if curTool then
-				fireSingleAttack(curTool)
-			end
-			if i < KILL_BURST_COUNT then task.wait(KILL_BURST_INTERVAL) end
-		end
-		burstRunning = false
-	end)
 end
 
 local function setAutoAtk(on)
@@ -1006,9 +999,7 @@ local function setAutoAtk(on)
 			lastToolName = t.Name
 		end
 		state.autoAttack = true
-		lastAutoAtkAt = 0
 		ensureLoop()
-		triggerKillBurst()
 	else
 		state.autoAttack = false
 		burstRunning = false
@@ -1017,17 +1008,35 @@ local function setAutoAtk(on)
 	refreshBtns()
 end
 
+local function triggerKillBurst()
+	if isDestroyed or burstRunning then return end
+	local t = findAttackTool()
+	if not t then return end
+	lockedTool = t
+	lastToolName = t.Name
+	burstRunning = true
+	task.spawn(function()
+		for i = 1, KILL_BURST_COUNT do
+			if isDestroyed then break end
+			local curTool = findAttackTool()
+			if not curTool then break end
+			lockedTool = curTool
+			fireSingleAttack(curTool)
+			if i < KILL_BURST_COUNT then task.wait(KILL_BURST_INTERVAL) end
+		end
+		burstRunning = false
+	end)
+end
+
 local function stepAutoAtk()
-	if burstRunning or not hum or hum.Health <= 0 then return end
-	local now = os.clock()
-	if (now - lastAutoAtkAt) < AUTO_ATTACK_INTERVAL then return end
-	lastAutoAtkAt = now
+	if burstRunning then return end
 	local activeTool = findAttackTool()
 	if not activeTool then return end
+	lockedTool = activeTool
 	fireSingleAttack(activeTool)
 end
 
-local function desiredFlyCf(tp)
+local function desiredSitCf(tp)
 	local tChar = tp.Character
 	local th = tChar and tChar:FindFirstChild("Head")
 	local tr = tChar and tChar:FindFirstChild("HumanoidRootPart")
@@ -1043,27 +1052,74 @@ local function desiredFlyCf(tp)
 	return (state.sitSpot == "front") and (fl * CFrame.new(0, -0.35, -d) * CFrame.Angles(0, math.rad(180), 0)) or (fl * CFrame.new(0, -0.35, d))
 end
 
-local function setHeadSit(on)
-	if on then
+local function desiredFlightCf(tp)
+	local tChar = tp.Character
+	local th = tChar and tChar:FindFirstChild("Head")
+	local tr = tChar and tChar:FindFirstChild("HumanoidRootPart")
+	local d = math.max(0, state.sitDist)
+	if state.sitSpot == "head" then
+		local bp = th or tr
+		return bp and (bp.CFrame * CFrame.new(0, 4.2, math.clamp(d - 2.3, -2, 6))) or nil
+	end
+	local br = tr or th
+	if not br then return nil end
+	local _, y, _ = br.CFrame:ToOrientation()
+	local fl = CFrame.new(br.Position + Vector3.new(0, 2.6, 0)) * CFrame.Angles(0, y, 0)
+	return (state.sitSpot == "front") and (fl * CFrame.new(0, 0, -d) * CFrame.Angles(0, math.rad(180), 0)) or (fl * CFrame.new(0, 0, d))
+end
+
+local function desiredModeCf(tp)
+	if isFlightSitActive() then
+		return desiredFlightCf(tp)
+	end
+	return desiredSitCf(tp)
+end
+
+local function setHsMode(mode)
+	if mode == "HS" or mode == "FS" then
 		local tp = getActiveChaseTarget()
-		if not tp then return end
-		state.headSit = true
-		lastFlyTpAt = 0
-		local cf = desiredFlyCf(tp)
+		if not tp then
+			state.hsMode = "OFF"
+			refreshBtns()
+			return
+		end
+		state.hsMode = mode
+		local cf = desiredModeCf(tp)
 		local thum = tp.Character and tp.Character:FindFirstChildOfClass("Humanoid")
 		if cf and thum and thum.Health > 0 and hum then
-			pcall(function() hum.Sit = false hum.PlatformStand = false end)
+			pcall(function()
+				if mode == "FS" then
+					hum.Sit = false
+					hum.PlatformStand = false
+				else
+					hum.Sit = true
+				end
+			end)
 			snapTo(cf, 0.25)
-			lastFlyTpAt = os.clock()
 		end
 		ensureLoop()
 	else
-		state.headSit = false
+		state.hsMode = "OFF"
 		snapCf = nil
-		pcall(function() if hum then hum.Sit = false hum.PlatformStand = false end end)
+		pcall(function()
+			if hum then
+				hum.Sit = false
+				hum.PlatformStand = false
+			end
+		end)
 		stopLoop()
 	end
 	refreshBtns()
+end
+
+local function cycleHsMode()
+	if state.hsMode == "OFF" then
+		setHsMode("HS")
+	elseif state.hsMode == "HS" then
+		setHsMode("FS")
+	else
+		setHsMode("OFF")
+	end
 end
 
 local function setBringTarget(on)
@@ -1145,15 +1201,14 @@ local function resetCustomSettings()
 	burstRunning = false
 	lockedTool = nil
 	lastToolName = nil
-	state.headSit = false
+	state.hsMode = "OFF"
 	state.bringTarget = false
 	state.dEspPlus = false
 	state.spectate = false
 	state.sitSpot = DEFAULT_SIT_SPOT
 	state.sitDist = DEFAULT_SIT_DIST
 	snapCf = nil
-	lastFlyTpAt = 0
-	lastAutoAtkAt = 0
+	lastAutoRespawnAt = 0
 	sdInput.Text = tostring(DEFAULT_SIT_DIST)
 	restoreFlexibleHitboxes()
 	clearEspVisuals()
@@ -1249,7 +1304,7 @@ local function removeFromSelectedPool(uid)
 	if activeChaseId == uid then
 		activeChaseId = nil
 		if state.dEspPlus then state.dEspPlus = false restoreFlexibleHitboxes() end
-		if state.headSit then setHeadSit(false) end
+		if isAnySitModeActive() then setHsMode("OFF") end
 		if state.bringTarget then setBringTarget(false) end
 		if state.spectate then setSpectate(false) end
 	end
@@ -1327,7 +1382,7 @@ local function rebuildSelectedChaseBar()
 				if activeChaseId == uid then
 					activeChaseId = nil
 					if state.dEspPlus then state.dEspPlus = false restoreFlexibleHitboxes() end
-					if state.headSit then setHeadSit(false) end
+					if isAnySitModeActive() then setHsMode("OFF") end
 					if state.bringTarget then setBringTarget(false) end
 					if state.spectate then setSpectate(false) end
 				else
@@ -1336,9 +1391,9 @@ local function rebuildSelectedChaseBar()
 					promoteChaseToTop(uid)
 					offlineDisplayText = nil
 					local tp = getActiveChaseTarget()
-					if tp and state.headSit and hum then
-						local cf = desiredFlyCf(tp)
-						if cf then snapTo(cf, 0.25) lastFlyTpAt = os.clock() end
+					if tp and isAnySitModeActive() and hum then
+						local cf = desiredModeCf(tp)
+						if cf then snapTo(cf, 0.25) end
 					elseif tp and state.spectate then
 						updateSpec()
 					end
@@ -1459,7 +1514,7 @@ track(Players.PlayerRemoving:Connect(function(lp)
 		offlineDisplayText = string.format("%s · offline", lp.DisplayName)
 		activeChaseId = nil
 		if state.dEspPlus then state.dEspPlus = false restoreFlexibleHitboxes() end
-		if state.headSit then setHeadSit(false) end
+		if isAnySitModeActive() then setHsMode("OFF") end
 		if state.bringTarget then setBringTarget(false) end
 		if state.spectate then setSpectate(false) end
 	end
@@ -1477,9 +1532,29 @@ end))
 refreshBtns = function()
 	if isDestroyed then return end
 	local chasePlr = getActiveChaseTarget()
-	hsToggleBtn.BackgroundColor3 = (state.headSit and chasePlr) and C_ORANGE or C_CARD
-	hsToggleBtn.TextColor3 = (state.headSit and chasePlr) and C_BLACK or C_TEXT
-	hsToggleBtn.Text = (state.headSit and chasePlr) and string.format("HS : %s", chasePlr.DisplayName) or "HS OFF"
+	local modeActive = isAnySitModeActive() and (chasePlr ~= nil)
+	if not modeActive then
+		hsToggleBtn.BackgroundColor3 = C_CARD
+		hsToggleBtn.TextColor3 = C_TEXT
+		hsToggleBtn.Text = "HS OFF"
+		hsTile.BackgroundColor3 = C_DARK_GRAY
+		hsTile.TextColor3 = C_TEXT
+		hsTile.Text = "HS"
+	elseif state.hsMode == "FS" then
+		hsToggleBtn.BackgroundColor3 = C_WHITE
+		hsToggleBtn.TextColor3 = C_BLACK
+		hsToggleBtn.Text = string.format("FS : %s", chasePlr.DisplayName)
+		hsTile.BackgroundColor3 = C_WHITE
+		hsTile.TextColor3 = C_BLACK
+		hsTile.Text = "FS"
+	else
+		hsToggleBtn.BackgroundColor3 = C_ORANGE
+		hsToggleBtn.TextColor3 = C_BLACK
+		hsToggleBtn.Text = string.format("HS : %s", chasePlr.DisplayName)
+		hsTile.BackgroundColor3 = C_ORANGE
+		hsTile.TextColor3 = C_BLACK
+		hsTile.Text = "HS"
+	end
 
 	for spotKey, b in pairs({ head = spotH, front = spotF, back = spotB }) do
 		local active = (state.sitSpot == spotKey)
@@ -1496,7 +1571,7 @@ refreshBtns = function()
 	pinMenuBtn.Text = state.menuLocked and "PIN:ON" or "PIN:OFF"
 
 	for tileBtn, on in pairs({
-		[hsTile] = state.headSit, [tvTile] = state.spectate,
+		[tvTile] = state.spectate,
 		[dEspPlusTile] = state.dEspPlus, [faCircle] = state.bringTarget,
 	}) do
 		tileBtn.BackgroundColor3 = on and C_ORANGE or C_DARK_GRAY
@@ -1509,6 +1584,7 @@ local function killScript()
 	if isDestroyed then return end
 	isDestroyed = true
 	for k in pairs(state) do if type(state[k]) == "boolean" then state[k] = false end end
+	state.hsMode = "OFF"
 	snapCf = nil
 	if hbConn then pcall(function() hbConn:Disconnect() end) hbConn = nil end
 	if rsConn then pcall(function() rsConn:Disconnect() end) rsConn = nil end
@@ -1583,13 +1659,13 @@ do
 	end))
 	track(UserInputService.InputChanged:Connect(function(inp)
 		if not trackingTap then return end
-		if (inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseMovement) and (inp.Position - downPos).Magnitude > 5 then
+		if (inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType.MouseMovement) and (inp.Position - downPos).Magnitude > 5 then
 			microDidDrag = true
 		end
 	end))
 	track(UserInputService.InputEnded:Connect(function(inp)
 		if not trackingTap then return end
-		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType.MouseButton1 then
 			trackingTap = false
 			local now = os.clock()
 			if microDidDrag or (now - downTime) > 0.6 then lastMicroTapTime = 0 return end
@@ -1645,14 +1721,42 @@ track(pinMenuBtn.Activated:Connect(function() state.menuLocked = not state.menuL
 track(resetSettingsBtn.Activated:Connect(resetCustomSettings))
 track(killBottomBtn.Activated:Connect(killScript))
 
-track(killTile.Activated:Connect(function()
-	setAutoAtk(not state.autoAttack)
-end))
+do
+	local killHoldSeq = 0
+	local killHoldFired = false
+	local killTracking = false
+
+	track(killTile.InputBegan:Connect(function(inp)
+		if isDestroyed then return end
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			killTracking = true
+			killHoldFired = false
+			killHoldSeq = killHoldSeq + 1
+			local seq = killHoldSeq
+			task.delay(KILL_HOLD_SEC, function()
+				if not isDestroyed and killTracking and killHoldSeq == seq and not killHoldFired and state.autoAttack then
+					killHoldFired = true
+					triggerKillBurst()
+				end
+			end)
+		end
+	end))
+
+	track(killTile.InputEnded:Connect(function(inp)
+		if isDestroyed or not killTracking then return end
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			killTracking = false
+			killHoldSeq = killHoldSeq + 1
+			if killHoldFired then return end
+			setAutoAtk(not state.autoAttack)
+		end
+	end))
+end
 
 track(exTile.Activated:Connect(function() setCollapsed(false) end))
 track(srpTile.Activated:Connect(instantRespawn))
-track(hsToggleBtn.Activated:Connect(function() setHeadSit(not state.headSit) end))
-track(hsTile.Activated:Connect(function() setHeadSit(not state.headSit) end))
+track(hsToggleBtn.Activated:Connect(cycleHsMode))
+track(hsTile.Activated:Connect(cycleHsMode))
 track(faCircle.Activated:Connect(function() setBringTarget(not state.bringTarget) end))
 track(listFoldBtn.Activated:Connect(function() state.listExpanded = not state.listExpanded refreshDropdowns() end))
 track(dEspPlusTile.Activated:Connect(function() setDEspPlus(not state.dEspPlus) end))
@@ -1662,9 +1766,9 @@ for spotKey, b in pairs({ head = spotH, front = spotF, back = spotB }) do
 	track(b.Activated:Connect(function()
 		state.sitSpot = spotKey
 		local tp = getActiveChaseTarget()
-		if state.headSit and tp and hum then
-			local cf = desiredFlyCf(tp)
-			if cf then snapTo(cf, 0.25) lastFlyTpAt = os.clock() end
+		if isAnySitModeActive() and tp and hum then
+			local cf = desiredModeCf(tp)
+			if cf then snapTo(cf, 0.25) end
 		end
 		refreshBtns()
 	end))
@@ -1675,9 +1779,9 @@ track(sdBtn.Activated:Connect(function()
 	if n and n >= 0 and n <= 100 then
 		state.sitDist = n
 		local tp = getActiveChaseTarget()
-		if state.headSit and tp and hum then
-			local cf = desiredFlyCf(tp)
-			if cf then snapTo(cf, 0.25) lastFlyTpAt = os.clock() end
+		if isAnySitModeActive() and tp and hum then
+			local cf = desiredModeCf(tp)
+			if cf then snapTo(cf, 0.25) end
 		end
 		if state.bringTarget then pullTargetFacingMe() end
 		if state.dEspPlus then stepFlexibleHitbox() end
@@ -1707,12 +1811,27 @@ track(UserInputService.InputEnded:Connect(function(inp)
 end))
 track(UserInputService.JumpRequest:Connect(function()
 	if isDestroyed or not hum or not root or hum.Health <= 0 or isMounted() then return end
-	if state.headSit then setHeadSit(false) return end
+	if isAnySitModeActive() then setHsMode("OFF") return end
 	doJump(hum, root)
 end))
 
+local function checkChaseDistanceAutoRespawn()
+	local tp = getActiveChaseTarget()
+	if not tp or not hum or hum.Health <= 0 then return end
+	local myPos = getMyReferencePos()
+	local tPart = getTargetPartForPlayer(tp)
+	if not myPos or not tPart then return end
+	if (myPos - tPart.Position).Magnitude > CHASE_AUTO_RESPAWN_DIST then
+		local now = os.clock()
+		if (now - lastAutoRespawnAt) >= CHASE_AUTO_RESPAWN_COOLDOWN then
+			lastAutoRespawnAt = now
+			instantRespawn()
+		end
+	end
+end
+
 stopLoop = function()
-	if not (state.autoAttack or state.headSit or state.spectate or state.bringTarget or state.dEspPlus or activeChaseId ~= nil) then
+	if not (state.autoAttack or isAnySitModeActive() or state.spectate or state.bringTarget or state.dEspPlus or activeChaseId ~= nil) then
 		if hbConn then pcall(function() hbConn:Disconnect() end) hbConn = nil end
 	end
 end
@@ -1743,7 +1862,7 @@ rsConn = track(RunService.RenderStepped:Connect(function(dt)
 	guardPos(root)
 	applyStats52()
 	if (holdingJump or hum.Jump) and not isMounted() then
-		if state.headSit then setHeadSit(false) return end
+		if isAnySitModeActive() then setHsMode("OFF") return end
 		doJump(hum, root)
 	end
 end))
@@ -1754,19 +1873,25 @@ ensureLoop = function()
 		if isDestroyed then return end
 		if state.dEspPlus then stepFlexibleHitbox() end
 		if state.bringTarget then pullTargetFacingMe() end
+		checkChaseDistanceAutoRespawn()
 		if not hum or not root or hum.Health <= 0 then return end
 		guardPos(root)
 		applyStats52()
-		if state.headSit then
+		if isAnySitModeActive() then
 			local tp = getActiveChaseTarget()
-			if not tp then setHeadSit(false)
+			if not tp then setHsMode("OFF")
 			else
 				local thum = tp.Character and tp.Character:FindFirstChildOfClass("Humanoid")
-				local cf = desiredFlyCf(tp)
-				local now = os.clock()
-				if cf and thum and thum.Health > 0 and (now - lastFlyTpAt) >= FLY_TELEPORT_INTERVAL then
-					lastFlyTpAt = now
-					pcall(function() hum.Sit = false hum.PlatformStand = false end)
+				local cf = desiredModeCf(tp)
+				if cf and thum and thum.Health > 0 then
+					pcall(function()
+						if isFlightSitActive() then
+							hum.Sit = false
+							hum.PlatformStand = false
+						elseif not hum.Sit then
+							hum.Sit = true
+						end
+					end)
 					snapTo(cf, 0.25)
 				end
 			end
@@ -1791,7 +1916,7 @@ local function bindChar(c)
 	setHumanoidStatesEnabled(hum, true)
 	applyCamMax()
 	applyStats52()
-	if state.autoAttack or state.headSit or state.spectate or state.bringTarget or state.dEspPlus or activeChaseId ~= nil then ensureLoop() end
+	if state.autoAttack or isAnySitModeActive() or state.spectate or state.bringTarget or state.dEspPlus or activeChaseId ~= nil then ensureLoop() end
 	refreshBtns()
 	table.insert(charConns, hum:GetPropertyChangedSignal("WalkSpeed"):Connect(applyStats52))
 	table.insert(charConns, hum:GetPropertyChangedSignal("JumpPower"):Connect(applyStats52))
